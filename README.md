@@ -154,10 +154,6 @@ Friends join through **Valheim → Join Game → Join IP** and paste the address
 - With **Start with the server** checked, the hidden playit.gg agent starts with the server and the public address comes online automatically. The address stays the same between sessions and across server restarts.
 - Use **Turn off public address** to stop sharing while keeping the server running, or **Unlink playit.gg** to disconnect the PC. If a saved link becomes invalid, ValheimBench clears it so **Link playit.gg** is available again. Transient network and rate-limit errors while creating the tunnel are retried.
 
-### Why not a Cubi-style custom subdomain?
-
-Cubi's `name.play.ariser.app` addresses are created by a Cloudflare Worker that writes `_minecraft._tcp` **SRV records** — a DNS feature that only the Minecraft Java client looks up. Valheim runs on UDP and never queries SRV records, so a `*.play.ariser.app` subdomain cannot point Valheim clients at your server. The playit.gg address (`name.gl.at.ply.gg:port`) is the Valheim equivalent: free, fixed between sessions, and copyable with one click. (playit.gg's own "Custom Domain" is a paid add-on and still needs the `:port` suffix for UDP.)
-
 ## Data and portability
 
 ValheimBench keeps everything next to the executable (or in the install folder):
