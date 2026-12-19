@@ -1,0 +1,23 @@
+# Local runtime data (profiles, saved worlds, server install, logs)
+/data/
+/server/
+
+# Python
+__pycache__/
+*.py[cod]
+*.spec
+*.log
+.venv/
+venv/
+
+# Build output and locally built binaries (attach them to GitHub Releases)
+/build/
+/dist/
+/ValheimBench.exe
+/ValheimBenchSetup-*.exe
+/test.exe
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
