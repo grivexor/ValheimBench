@@ -23,6 +23,9 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+; Keep the app started at the end of setup free of RedirectionGuard so it can
+; traverse reparse points inside server folders created by other tools.
+RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763

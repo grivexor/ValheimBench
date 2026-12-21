@@ -143,6 +143,69 @@ class ManagerTests(Bench):
         self.assertTrue(any("Stopping server" in x for x in self.lines(stream="sys")))
         self.assertFalse(self.mgr.start("missing-id"))
 
+    def test_start_repairs_stale_managed_junction(self):
+        p = self.new_server()
+        pid = p["id"]
+        sdir = Path(p["serverDir"])
+        alias = sdir / "valheim_Data"
+        alias.mkdir()
+        stale = self.tmp / "stale-managed"
+        stale.mkdir()
+        (stale / "Stale.dll").write_text("stale", encoding="utf-8")
+        link = alias / "Managed"
+        res = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(stale)],
+                             capture_output=True, text=True, errors="replace")
+        self.assertEqual(res.returncode, 0, (res.stderr or res.stdout or "").strip())
+        self.assertTrue(self.mgr.start(pid))
+        self.wait(lambda: self.mgr.status(pid) == "running", label="running after repair")
+        target = sdir / "valheim_server_Data" / "Managed"
+        self.assertFalse(os.path.isjunction(link))
+        self.assertTrue(link.is_dir())
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", target / "Assembly-CSharp.dll"))
+        self.assertFalse((link / "Stale.dll").exists())
+        self.assertTrue(any("Repaired the Online-Fix server layout" in x for x in self.lines(stream="sys")))
+        self.mgr.kill(pid)
+        self.wait(lambda: self.mgr.status(pid) == "stopped", label="stopped")
+
+    def test_start_retries_after_onlinefix_load_dialog(self):
+        p = self.new_server()
+        pid = p["id"]
+        first_pid = []
+
+        def fake_dialog(proc_pid):
+            if not first_pid:
+                first_pid.append(proc_pid)
+                return r"Failed to load C:\srv\valheim_Data\Managed\com.rlabrecque.steamworks.net.dll"
+            return ""
+
+        with mock.patch.object(server, "_onlinefix_dialog_error", side_effect=fake_dialog), \
+                mock.patch.object(server, "ONLINEFIX_DIALOG_POLL", 0.05), \
+                mock.patch.object(server, "ONLINEFIX_RETRY_DELAY", 0.05):
+            self.assertTrue(self.mgr.start(pid))
+            self.wait(lambda: self.mgr.status(pid) == "running", label="running after retry")
+        self.assertTrue(first_pid)
+        self.assertTrue(any("Online-Fix reported: Failed to load" in x for x in self.lines(stream="sys")))
+        self.assertTrue(any("Retrying server launch (1 of 2)" in x for x in self.lines(stream="sys")))
+        launched = self.lines(stream="sys", contains="Launched valheim_server.exe")
+        self.assertGreaterEqual(len(launched), 2)
+        self.mgr.kill(pid)
+        self.wait(lambda: self.mgr.status(pid) == "stopped", label="stopped")
+
+    def test_start_reports_persistent_onlinefix_load_dialog(self):
+        p = self.new_server()
+        pid = p["id"]
+        msg = r"Failed to load D:\test\valheim_Data\Managed\com.rlabrecque.steamworks.net.dll"
+        with mock.patch.object(server, "_onlinefix_dialog_error", return_value=msg), \
+                mock.patch.object(server, "ONLINEFIX_DIALOG_POLL", 0.05), \
+                mock.patch.object(server, "ONLINEFIX_RETRY_DELAY", 0.05):
+            self.assertTrue(self.mgr.start(pid))
+            self.wait(lambda: self.mgr.status(pid) == "crashed", label="crashed after retries")
+        launched = self.lines(stream="sys", contains="Launched valheim_server.exe")
+        self.assertEqual(len(launched), 1 + server.ONLINEFIX_RETRIES)
+        self.assertTrue(any("Online-Fix could not load its managed files" in x for x in self.lines(stream="err")))
+        toasts = [ev for ev in self.events if ev.get("type") == "toast" and ev.get("level") == "error"]
+        self.assertTrue(any("Online-Fix could not load" in t.get("message", "") for t in toasts))
+
     def test_prestart_backup_and_log_rotation(self):
         p = self.new_server()
         pid = p["id"]
@@ -262,7 +325,9 @@ class SetupTests(Bench):
         self.assertEqual((sdir / "valheim_server_Data" / "Managed" / "Assembly-CSharp.dll.orig").read_text(encoding="utf-8"), "original-managed")
         self.assertEqual((sdir / "valheim_server_Data" / "Plugins" / "BepInEx.dll").read_text(encoding="utf-8"), "bepinex-core")
         self.assertEqual((sdir / "steam_api64.dll").read_text(encoding="utf-8"), "fix-steam-api")
-        self.assertTrue(os.path.isjunction(sdir / "valheim_Data" / "Managed"))
+        self.assertFalse(os.path.isjunction(sdir / "valheim_Data" / "Managed"))
+        self.assertTrue(os.path.samefile(sdir / "valheim_Data" / "Managed" / "Assembly-CSharp.dll",
+                                         sdir / "valheim_server_Data" / "Managed" / "Assembly-CSharp.dll"))
         self.assertTrue(any("Update state" in x or "Installing Valheim" in x or "SteamCMD finished" in x for x in self.lines()))
         # setup toast
         toasts = [e for e in self.events if e.get("type") == "toast"]
@@ -599,6 +664,45 @@ class UITests(Bench):
         self.assertIsNone(app.current_id)
         self.assertEqual(app._screen, "library")
         self.assertTrue(hasattr(app, "btn_empty_new"))
+
+    def test_settings_autosave_before_leaving_tab_or_starting(self):
+        app = self.app
+        p = self.ui_profile()
+        pid = p["id"]
+        custom = self.tmp / "custom-server"
+        custom.mkdir()
+        app._show_tab("settings")
+        app.set_vars["serverDir"].set(str(custom))
+        app.set_vars["port"].set("32400")
+        self.assertTrue(app._settings_dirty())
+        app._show_tab("dashboard")
+        self.assertEqual(app._tab_name, "dashboard")
+        saved = store.get(pid)
+        self.assertEqual(saved["serverDir"], str(custom))
+        self.assertEqual(saved["port"], 32400)
+        self.assertFalse(app._settings_dirty())
+        # invalid pending edits block leaving Settings, starting and setup
+        app._show_tab("settings")
+        app.set_vars["port"].set("not-a-port")
+        app._show_tab("dashboard")
+        self.assertEqual(app._tab_name, "settings")
+        self.assertIn("Port must be a number", app.lbl_set_status.cget("text"))
+        with mock.patch.object(app.mgr, "start") as start:
+            app._act_start()
+            start.assert_not_called()
+        self.assertEqual(store.get(pid)["port"], 32400)
+        with mock.patch.object(self.ui.filedialog, "askopenfilename") as ask, \
+                mock.patch.object(app.mgr, "setup_from_zip") as setup:
+            app._choose_zip()
+            ask.assert_not_called()
+            setup.assert_not_called()
+        # fixing the field lets start through with the new port and folder
+        app.set_vars["port"].set("32401")
+        with mock.patch.object(app.mgr, "start") as start:
+            app._act_start()
+            start.assert_called_once_with(pid)
+        self.assertEqual(store.get(pid)["port"], 32401)
+        self.assertEqual(store.get(pid)["serverDir"], str(custom))
 
     def test_public_card_states_and_copy(self):
         app = self.app

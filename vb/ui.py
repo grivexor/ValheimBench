@@ -567,6 +567,7 @@ class App(tk.Tk):
         self._script_dirty = False
         self._script_loading = False
         self._loaded_pid: str | None = None
+        self._settings_baseline: dict | None = None
         self._measure_fonts: dict = {}
         self.card_rows: dict[str, dict] = {}
         self._grid_cols = 0
@@ -1608,6 +1609,8 @@ class App(tk.Tk):
         p = self.profile(pid)
         if not p:
             return
+        if not self._flush_settings_for(pid):
+            return
         try:
             self.mgr.start(pid)
         except Exception as exc:
@@ -1774,6 +1777,8 @@ class App(tk.Tk):
         self._show_toast("ok", "Profile renamed.")
 
     def _new_profile(self) -> None:
+        if getattr(self, "_loaded_pid", None) and not self._flush_settings_for():
+            return
         existing = {p["name"] for p in store.list_profiles()}
         n = len(existing) + 1
         name = f"Valheim Server {n}"
@@ -1794,6 +1799,8 @@ class App(tk.Tk):
         self._show_toast("info", "Profile created — set it up in Settings, then pick your Online-Fix .zip on the Dashboard.")
 
     def _show_library(self) -> None:
+        if not self._flush_settings_for():
+            return
         self._screen = "library"
         try:
             self.library_screen.tkraise()
@@ -1804,6 +1811,8 @@ class App(tk.Tk):
     def _open_server(self, pid: str) -> None:
         p = self.profile(pid)
         if not p:
+            return
+        if getattr(self, "_loaded_pid", None) != pid and not self._flush_settings_for():
             return
         self.current_id = pid
         if getattr(self, "_loaded_pid", None) != pid:
@@ -1830,6 +1839,9 @@ class App(tk.Tk):
     def _show_tab(self, name: str) -> None:
         if name not in getattr(self, "frames", {}):
             name = "dashboard"
+        if getattr(self, "_tab_name", None) == "settings" and name != "settings":
+            if not self._flush_settings_for():
+                return
         self._tab_name = name
         self._screen = "detail"
         self.detail_screen.tkraise()
@@ -2007,7 +2019,7 @@ class App(tk.Tk):
 
     def _act_start(self) -> None:
         pid = getattr(self, "_loaded_pid", None)
-        if pid:
+        if pid and self._flush_settings_for(pid):
             self.mgr.start(pid)
 
     def _act_stop(self) -> None:
@@ -2017,7 +2029,7 @@ class App(tk.Tk):
 
     def _act_restart(self) -> None:
         pid = getattr(self, "_loaded_pid", None)
-        if pid:
+        if pid and self._flush_settings_for(pid):
             self.mgr.restart(pid)
 
     def _act_kill(self) -> None:
@@ -2030,6 +2042,9 @@ class App(tk.Tk):
         p = self.profile(pid)
         if not p:
             return
+        if not self._flush_settings_for(pid):
+            return
+        p = self.profile(pid) or p
         snap = self.mgr.snapshot(pid)
         if snap["task"]:
             self.mgr.cancel_task(pid)
@@ -2540,7 +2555,7 @@ class App(tk.Tk):
         applied = bool(p.get("fixAppliedAt"))
         if task and not installing_now:
             self.step2_state.configure(text="Applying…", fg=BLUE)
-            self.step2_detail.configure(text="Extracting the Online-Fix archive, copying files and building the Managed junction.")
+            self.step2_detail.configure(text="Extracting the Online-Fix archive, copying files and linking the Managed folder.")
         elif applied:
             summary = report_lines[-1] if report_lines else ""
             self.step2_state.configure(text="Applied", fg=GREEN)
@@ -2816,6 +2831,50 @@ class App(tk.Tk):
             kind="danger", small=True, pad=(12, 6))
         self.btn_delete_profile.pack(side="left", padx=(8, 0))
 
+    def _settings_snapshot(self) -> dict | None:
+        if not hasattr(self, "env_text") or not getattr(self, "set_vars", None):
+            return None
+        v = self.set_vars
+        try:
+            return {
+                "serverName": v["serverName"].get(),
+                "worldName": v["worldName"].get(),
+                "password": v["password"].get(),
+                "port": v["port"].get(),
+                "extraArgs": v["extraArgs"].get(),
+                "restartDelay": v["restartDelay"].get(),
+                "serverDir": v["serverDir"].get(),
+                "steamcmdPath": v["steamcmdPath"].get(),
+                "isPublic": bool(self.set_bools["isPublic"].get()),
+                "crossplay": bool(self.set_bools["crossplay"].get()),
+                "autoRestart": bool(self.set_bools["autoRestart"].get()),
+                "tunnelAuto": bool(self.set_bools["tunnelAuto"].get()),
+                "env": self.env_text.get("1.0", "end-1c"),
+            }
+        except (KeyError, tk.TclError):
+            return None
+
+    def _settings_dirty(self) -> bool:
+        if getattr(self, "_loading", False):
+            return False
+        baseline = getattr(self, "_settings_baseline", None)
+        if baseline is None:
+            return False
+        current = self._settings_snapshot()
+        return current is not None and current != baseline
+
+    def _flush_settings_for(self, pid: str | None = None) -> bool:
+        """Persist unsaved valid Settings edits before an action or tab switch."""
+        loaded = getattr(self, "_loaded_pid", None)
+        if not loaded or (pid is not None and pid != loaded):
+            return True
+        if not self._settings_dirty():
+            return True
+        if self._save_settings(silent=True):
+            return True
+        self._show_toast("error", "Fix the Settings fields before continuing.")
+        return False
+
     def _load_settings_form(self, p: dict | None) -> None:
         if not p:
             return
@@ -2837,6 +2896,7 @@ class App(tk.Tk):
             self.env_text.insert("1.0", p.get("env") or "")
             self.lbl_set_status.configure(text="")
             self._update_settings_info(p)
+            self._settings_baseline = self._settings_snapshot()
         finally:
             self._loading = False
 
@@ -2859,11 +2919,11 @@ class App(tk.Tk):
     def _set_settings_status(self, text: str, ok: bool = True) -> None:
         self.lbl_set_status.configure(text=text, fg=GREEN if ok else "#fca5a5")
 
-    def _save_settings(self) -> None:
+    def _save_settings(self, silent: bool = False) -> bool:
         pid = getattr(self, "_loaded_pid", None)
         p = self.profile(pid)
         if not p:
-            return
+            return False
         v = self.set_vars
         server_name = v["serverName"].get().strip()
         world = v["worldName"].get().strip()
@@ -2872,31 +2932,31 @@ class App(tk.Tk):
             port = int(v["port"].get().strip())
         except ValueError:
             self._set_settings_status("Port must be a number between 1024 and 65535.", ok=False)
-            return
+            return False
         try:
             delay = int(v["restartDelay"].get().strip())
         except ValueError:
             self._set_settings_status("Restart delay must be a whole number of seconds (1–600).", ok=False)
-            return
+            return False
         server_dir = v["serverDir"].get().strip()
         if not server_name:
             self._set_settings_status("Server name cannot be empty.", ok=False)
-            return
+            return False
         if not store.WORLD_RE.match(world):
             self._set_settings_status("World name must be 1–32 characters: letters, numbers, underscore or dash (no spaces).", ok=False)
-            return
+            return False
         if len(password) < 5 or re.search(r"[\s\"']", password):
             self._set_settings_status("Password must be at least 5 characters with no spaces or quotes.", ok=False)
-            return
+            return False
         if not (1024 <= port <= 65535):
             self._set_settings_status("Port must be between 1024 and 65535.", ok=False)
-            return
+            return False
         if not (1 <= delay <= 600):
             self._set_settings_status("Restart delay must be between 1 and 600 seconds.", ok=False)
-            return
+            return False
         if not server_dir:
             self._set_settings_status("Server folder cannot be empty.", ok=False)
-            return
+            return False
         patch = {
             "serverName": server_name, "worldName": world, "password": password, "port": port,
             "extraArgs": v["extraArgs"].get().strip(), "restartDelaySec": delay,
@@ -2908,12 +2968,15 @@ class App(tk.Tk):
             "env": self.env_text.get("1.0", "end-1c").strip(),
         }
         store.update(pid, patch)
+        self._settings_baseline = self._settings_snapshot()
         self._set_settings_status("Saved. Changes apply next time the server starts.", ok=True)
         self._reload_profiles()
         updated = self.profile(pid)
         if updated:
             self._update_settings_info(updated)
-        self._show_toast("ok", "Settings saved.")
+        if not silent:
+            self._show_toast("ok", "Settings saved.")
+        return True
 
     def _revert_settings(self) -> None:
         pid = getattr(self, "_loaded_pid", None)
@@ -3232,6 +3295,7 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ close
     def _on_close(self) -> None:
+        self._flush_settings_for()
         active = False
         for p in self.profiles:
             snap = self.mgr.snapshot(p["id"])

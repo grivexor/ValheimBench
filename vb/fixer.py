@@ -6,7 +6,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
 import time
 import zipfile
 from pathlib import Path
@@ -331,35 +330,140 @@ def _apply_payload(root: Path, ctx: _Ctx) -> None:
 
 # ------------------------------------------------------------------ layout
 
-def _ensure_junction(link: Path, target: Path, ctx: _Ctx) -> None:
+def _is_reparse(link: Path) -> bool:
+    return os.path.isjunction(link) or os.path.islink(link)
+
+
+def _reparse_target(link: Path) -> str:
+    try:
+        return os.readlink(link)
+    except OSError:
+        return ""
+
+
+def _same_copy(src: Path, dst: Path) -> bool:
+    try:
+        a = src.stat()
+        b = dst.stat()
+    except OSError:
+        return False
+    return a.st_size == b.st_size and a.st_mtime_ns == b.st_mtime_ns
+
+
+def _has_foreign_entries(link: Path, target: Path) -> bool:
+    """True when the real folder holds entries that are not in target."""
+    for root, dirs, files in os.walk(link):
+        rel = Path(root).relative_to(link)
+        for name in dirs + files:
+            if not (target / rel / name).exists():
+                return True
+    return False
+
+
+def _sync_managed_tree(link: Path, target: Path, ctx: _Ctx) -> tuple[int, int]:
+    """Mirror target into link using hard links, refreshing changed files.
+
+    Returns (new_links, refreshed_links). Hard links are the default because
+    both folders always live on the server's volume; a copy is used only when
+    the filesystem refuses links.
+    """
+    linked = 0
+    refreshed = 0
+    fallback_error = ""
+    for root, dirs, files in os.walk(target):
+        _check_cancel(ctx.should_cancel)
+        dirs[:] = sorted(dirs, key=str.lower)
+        rel = Path(root).relative_to(target)
+        dst_root = link / rel
+        try:
+            dst_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise FixError(f"Could not create {dst_root}: {exc}") from exc
+        for fname in sorted(files, key=str.lower):
+            src = Path(root) / fname
+            dst = dst_root / fname
+            existed = False
+            try:
+                if dst.exists() or dst.is_symlink():
+                    if dst.is_dir():
+                        raise OSError("a folder is in the way")
+                    if os.path.samefile(src, dst) or _same_copy(src, dst):
+                        continue
+                    dst.unlink()
+                    existed = True
+                try:
+                    os.link(src, dst)
+                except OSError as exc:
+                    fallback_error = fallback_error or str(exc)
+                    shutil.copy2(src, dst)
+            except OSError as exc:
+                raise FixError(f"Could not prepare {dst}: {exc}") from exc
+            if existed:
+                refreshed += 1
+            else:
+                linked += 1
+    if fallback_error:
+        ctx.note(f"copied valheim_Data\\Managed files (hard links unavailable: {fallback_error})")
+    return linked, refreshed
+
+
+def _ensure_managed_layout(link: Path, target: Path, ctx: _Ctx) -> bool:
+    """Make valheim_Data\\Managed a real folder of hard links to target's files.
+
+    Online-Fix's loader opens <server>\\valheim_Data\\Managed\\*.dll even though
+    the assemblies live in valheim_server_Data\\Managed. Earlier builds used a
+    directory junction here, but processes started by the installer inherit
+    RedirectionGuard, which refuses junctions created by non-admin users. A
+    real folder of hard links has no reparse point, so those processes resolve
+    the DLLs normally. Old junctions/symlinks are converted in place.
+    """
     if not target.is_dir():
         raise FixError(f"Could not find {target} in the server folder. Install the dedicated server files first.")
-    link.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.isjunction(link):
-        ctx.note(f"junction valheim_Data\\Managed already exists -> {target.name} (target: {os.readlink(link)})")
-        return
-    if link.exists():
-        if link.is_dir():
+    try:
+        link.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise FixError(f"Could not create {link.parent}: {exc}") from exc
+    changed = False
+    if _is_reparse(link):
+        current = _reparse_target(link)
+        try:
+            os.rmdir(link)
+        except OSError:
             try:
-                if not any(link.iterdir()):
-                    link.rmdir()
-                else:
-                    moved = link.with_name(f"Managed.pre-junction-{int(time.time())}")
-                    link.rename(moved)
-                    ctx.note(f"moved existing valheim_Data\\Managed aside to {moved.name}")
+                link.unlink()
             except OSError as exc:
-                raise FixError(f"Could not prepare valheim_Data\\Managed for the junction: {exc}") from exc
-        else:
+                raise FixError(f"Could not replace the old valheim_Data\\Managed link: {exc}") from exc
+        ctx.note(f"replaced junction valheim_Data\\Managed (was -> {current or 'unknown'})")
+        changed = True
+    elif link.exists() and not link.is_dir():
+        try:
             link.unlink()
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(
-        ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
-        capture_output=True, text=True, errors="replace", creationflags=flags,
-    )
-    if res.returncode != 0 or not (os.path.isjunction(link) or link.exists()):
-        detail = (res.stderr or res.stdout or "").strip() or f"exit code {res.returncode}"
-        raise FixError(f"Could not create the valheim_Data\\Managed junction: {detail}")
-    ctx.note(f"junction valheim_Data\\Managed -> {ctx.data_dir_name}\\Managed")
+        except OSError as exc:
+            raise FixError(f"Could not prepare valheim_Data\\Managed: {exc}") from exc
+        ctx.note("removed file blocking valheim_Data\\Managed")
+        changed = True
+    elif link.is_dir() and _has_foreign_entries(link, target):
+        moved = link.with_name(f"Managed.pre-link-{int(time.time())}")
+        try:
+            link.rename(moved)
+        except OSError as exc:
+            raise FixError(f"Could not move the old valheim_Data\\Managed folder aside: {exc}") from exc
+        ctx.note(f"moved existing valheim_Data\\Managed aside to {moved.name}")
+        changed = True
+    try:
+        link.mkdir(exist_ok=True)
+    except OSError as exc:
+        raise FixError(f"Could not create valheim_Data\\Managed: {exc}") from exc
+    linked, refreshed = _sync_managed_tree(link, target, ctx)
+    if linked or refreshed:
+        changed = True
+        ctx.note(
+            f"linked valheim_Data\\Managed -> {ctx.data_dir_name}\\Managed "
+            f"({linked} new, {refreshed} refreshed)"
+        )
+    elif not changed:
+        ctx.note(f"valheim_Data\\Managed already linked -> {ctx.data_dir_name}\\Managed")
+    return changed
 
 
 def _ensure_appid(server_dir: Path, ctx: _Ctx) -> None:
@@ -381,6 +485,28 @@ def find_data_dir(server_dir: Path) -> str:
             if entry.is_dir() and entry.name.lower() == DEFAULT_DATA_DIR.lower():
                 return entry.name
     return DEFAULT_DATA_DIR
+
+
+def repair_layout(server_dir: str | Path, log=None) -> bool:
+    """Keep the valheim_Data\\Managed folder linked to the real Managed files.
+
+    Acts when the server's Managed folder exists and either the Online-Fix
+    alias folder (valheim_Data) or the loader manifest (dlllist.txt) is
+    present. Converts old junctions, recreates missing links and refreshes
+    hard links that point at outdated files. Returns True when it changed
+    anything.
+    """
+    log = log or _noop
+    server_dir = Path(server_dir)
+    alias_dir = server_dir / "valheim_Data"
+    data_dir_name = find_data_dir(server_dir)
+    target = server_dir / data_dir_name / "Managed"
+    if not target.is_dir():
+        return False
+    if not alias_dir.is_dir() and not (server_dir / "dlllist.txt").is_file():
+        return False
+    ctx = _Ctx(server_dir, data_dir_name, log, None)
+    return _ensure_managed_layout(alias_dir / "Managed", target, ctx)
 
 
 # ------------------------------------------------------------------ pre-check
@@ -502,8 +628,7 @@ def apply_fix_zip(server_dir: str | Path, zip_path: str | Path, log=None, should
         _apply_payload(payload, ctx)
 
         ctx.note("preparing Online-Fix layout…")
-        (server_dir / "valheim_Data").mkdir(parents=True, exist_ok=True)
-        _ensure_junction(server_dir / "valheim_Data" / "Managed", server_dir / data_dir_name / "Managed", ctx)
+        _ensure_managed_layout(server_dir / "valheim_Data" / "Managed", server_dir / data_dir_name / "Managed", ctx)
         _ensure_appid(server_dir, ctx)
 
         if ctx.copied == 0:

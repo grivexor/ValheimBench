@@ -1,5 +1,6 @@
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -28,6 +29,14 @@ def make_zip(path: Path, entries: dict) -> Path:
                 data = data.encode("utf-8")
             zf.writestr(name, data)
     return path
+
+
+def make_junction(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
+                         capture_output=True, text=True, errors="replace")
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout or "").strip() or f"mklink exit {res.returncode}")
 
 
 def install_fake_server(sdir: Path) -> Path:
@@ -203,10 +212,11 @@ class FixerTests(Sandbox):
         self.assertEqual((sdir / "dlllist.txt").read_text(encoding="utf-8"), "OnlineFix64.dll\nCustom.dll\n")
         self.assertFalse((sdir / "readme.txt").exists())
         link = sdir / "valheim_Data" / "Managed"
-        self.assertTrue(os.path.isjunction(link), "Managed junction missing")
-        self.assertTrue(os.readlink(link).rstrip("\\/").lower().endswith("valheim_server_data\\managed"))
+        self.assertFalse(os.path.isjunction(link), "Managed must be a real folder, not a junction")
+        self.assertTrue(link.is_dir())
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", managed / "Assembly-CSharp.dll"))
         self.assertEqual((link / "Assembly-CSharp.dll").read_text(encoding="utf-8"), "patched-managed")
-        self.assertTrue(any("junction" in ln for ln in report["report"]))
+        self.assertTrue(any("linked valheim_Data\\Managed" in ln for ln in report["report"]))
 
     def test_wrapped_alias_and_mirrors(self):
         sdir = self._server()
@@ -224,8 +234,103 @@ class FixerTests(Sandbox):
             self.assertEqual((base / "P.dll").read_text(encoding="utf-8"), "p", base)
         self.assertEqual((sdir / "steam_api64.dll").read_text(encoding="utf-8"), "api")
         self.assertEqual((sdir / "BepInEx" / "core" / "BepInEx.dll").read_text(encoding="utf-8"), "core")
-        self.assertTrue(os.path.isjunction(sdir / "valheim_Data" / "Managed"))
+        link = sdir / "valheim_Data" / "Managed"
+        target = sdir / "valheim_server_Data" / "Managed"
+        self.assertFalse(os.path.isjunction(link))
+        self.assertTrue(link.is_dir())
+        self.assertTrue(os.path.samefile(link / "X.dll", target / "X.dll"))
         self.assertFalse((sdir / "__MACOSX").exists())
+
+    def test_repair_layout_creates_and_refreshes_managed_links(self):
+        sdir = self._server()
+        logs = []
+        # without valheim_Data nothing happens
+        self.assertFalse(fixer.repair_layout(sdir, log=logs.append))
+        self.assertFalse((sdir / "valheim_Data").exists())
+        # missing Managed folder in an existing alias folder is created as links
+        (sdir / "valheim_Data").mkdir()
+        self.assertTrue(fixer.repair_layout(sdir, log=logs.append))
+        link = sdir / "valheim_Data" / "Managed"
+        target = sdir / "valheim_server_Data" / "Managed"
+        self.assertTrue(link.is_dir())
+        self.assertFalse(os.path.isjunction(link))
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", target / "Assembly-CSharp.dll"))
+        self.assertEqual((link / "Assembly-CSharp.dll").read_text(encoding="utf-8"), "original-managed")
+        self.assertFalse(fixer.repair_layout(sdir, log=logs.append))
+        # a new file in the real Managed folder appears in the alias folder
+        (target / "New.dll").write_text("new", encoding="utf-8")
+        self.assertTrue(fixer.repair_layout(sdir, log=logs.append))
+        self.assertTrue(os.path.samefile(link / "New.dll", target / "New.dll"))
+        self.assertFalse(fixer.repair_layout(sdir, log=logs.append))
+        # SteamCMD replaces files with new ones; the stale hard link is refreshed
+        staged = target / "Assembly-CSharp.dll.new"
+        staged.write_text("updated-managed", encoding="utf-8")
+        os.replace(staged, target / "Assembly-CSharp.dll")
+        self.assertTrue(fixer.repair_layout(sdir, log=logs.append))
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", target / "Assembly-CSharp.dll"))
+        self.assertEqual((link / "Assembly-CSharp.dll").read_text(encoding="utf-8"), "updated-managed")
+        self.assertFalse(fixer.repair_layout(sdir, log=logs.append))
+
+    def test_repair_layout_converts_junction_to_linked_folder(self):
+        sdir = self._server()
+        logs = []
+        link = sdir / "valheim_Data" / "Managed"
+        target = sdir / "valheim_server_Data" / "Managed"
+        # a junction pointing at another folder is replaced
+        stale = self.tmp / "old-place" / "Managed"
+        stale.mkdir(parents=True)
+        (stale / "Old.dll").write_text("old", encoding="utf-8")
+        make_junction(link, stale)
+        self.assertTrue(os.path.isjunction(link))
+        self.assertTrue(fixer.repair_layout(sdir, log=logs.append))
+        self.assertFalse(os.path.isjunction(link))
+        self.assertTrue(link.is_dir())
+        self.assertFalse((link / "Old.dll").exists())
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", target / "Assembly-CSharp.dll"))
+        self.assertEqual((link / "Assembly-CSharp.dll").read_text(encoding="utf-8"), "original-managed")
+        self.assertTrue(any("replaced junction" in ln for ln in logs))
+        self.assertFalse(fixer.repair_layout(sdir, log=logs.append))
+        # a broken junction is replaced as well
+        for child in link.iterdir():
+            child.unlink()
+        link.rmdir()
+        make_junction(link, self.tmp / "gone" / "Managed")
+        self.assertTrue(os.path.isjunction(link))
+        self.assertTrue(fixer.repair_layout(sdir, log=logs.append))
+        self.assertFalse(os.path.isjunction(link))
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", target / "Assembly-CSharp.dll"))
+        self.assertEqual((link / "Assembly-CSharp.dll").read_text(encoding="utf-8"), "original-managed")
+
+    def test_repair_layout_recreates_missing_alias_folder(self):
+        sdir = self._server()
+        (sdir / "dlllist.txt").write_text("Custom.net", encoding="utf-8")
+        self.assertTrue(fixer.repair_layout(sdir))
+        link = sdir / "valheim_Data" / "Managed"
+        target = sdir / "valheim_server_Data" / "Managed"
+        self.assertFalse(os.path.isjunction(link))
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", target / "Assembly-CSharp.dll"))
+        self.assertEqual((link / "Assembly-CSharp.dll").read_text(encoding="utf-8"), "original-managed")
+        self.assertFalse(fixer.repair_layout(sdir))
+
+    def test_apply_fix_replaces_stale_junction(self):
+        sdir = self._server()
+        (sdir / "valheim_Data").mkdir()
+        old = self.tmp / "old-managed"
+        old.mkdir()
+        (old / "Old.dll").write_text("old", encoding="utf-8")
+        link = sdir / "valheim_Data" / "Managed"
+        make_junction(link, old)
+        z = make_zip(self.tmp / "fix.zip", {"valheim_data/plugins/P.dll": "p"})
+        report = fixer.apply_fix_zip(sdir, z)
+        self.assertTrue(report["ok"])
+        target = sdir / "valheim_server_Data" / "Managed"
+        self.assertFalse(os.path.isjunction(link))
+        self.assertTrue(link.is_dir())
+        self.assertFalse((link / "Old.dll").exists())
+        self.assertTrue(os.path.samefile(link / "Assembly-CSharp.dll", target / "Assembly-CSharp.dll"))
+        self.assertTrue(any("replaced junction" in ln for ln in report["report"]))
+        self.assertTrue((sdir / "valheim_Data" / "Plugins" / "P.dll").is_file())
+        self.assertEqual((link / "Assembly-CSharp.dll").read_text(encoding="utf-8"), "original-managed")
 
     def test_nested_zip(self):
         inner_path = self.tmp / "inner.zip"

@@ -32,6 +32,17 @@ BACKUPS_KEEP = 8
 LOG_ROTATE_KEEP = 12
 CONSOLE_MAX_BYTES = 2 * 1024 * 1024
 AGENT_STARTUP_CHECK = 4.0
+ONLINEFIX_DIALOG_WINDOW = 15.0
+ONLINEFIX_DIALOG_POLL = 0.4
+ONLINEFIX_RETRIES = 2
+ONLINEFIX_RETRY_DELAY = 1.0
+ONLINEFIX_ERROR_PREFIXES = (
+    "Failed to load ",
+    "Failed to open dlllist.txt",
+    "Failed to find InitMethod",
+    "Failed to get image of ",
+    "Failed to get mono_",
+)
 
 
 class _SetupCancelled(Exception):
@@ -97,6 +108,70 @@ def mask_command(argv: list[str]) -> str:
         else:
             shown.append(a)
     return subprocess.list2cmdline(shown)
+
+
+def _onlinefix_dialog_error(pid: int) -> str:
+    """Return the text of an Online-Fix loader error dialog owned by pid, if any."""
+    if os.name != "nt" or not pid:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, EnumProc, wintypes.LPARAM]
+        user32.EnumChildWindows.restype = wintypes.BOOL
+        user32.EnumWindows.argtypes = [EnumProc, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+
+        def text_of(hwnd) -> str:
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0 or length > 2048:
+                return ""
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            return buf.value.strip()
+
+        def child_texts(hwnd) -> list[str]:
+            out: list[str] = []
+
+            def on_child(child, _lparam):
+                text = text_of(child)
+                if text:
+                    out.append(text)
+                return len(out) < 32
+
+            user32.EnumChildWindows(hwnd, EnumProc(on_child), 0)
+            return out
+
+        found: list[str] = []
+
+        def on_top(hwnd, _lparam):
+            owner = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value != pid or not user32.IsWindowVisible(hwnd):
+                return True
+            texts = [text_of(hwnd)] + child_texts(hwnd)
+            hit = next((t for t in texts if t.startswith(ONLINEFIX_ERROR_PREFIXES)), "")
+            if hit:
+                parts = [t for t in texts if t and (t == hit or t.startswith("Error code"))]
+                found.append(" — ".join(parts)[:400])
+                return False
+            return True
+
+        user32.EnumWindows(EnumProc(on_top), 0)
+        return found[0] if found else ""
+    except Exception:
+        return ""
 
 
 # ------------------------------------------------------------------ start script
@@ -603,6 +678,7 @@ class Manager:
         final_status = "stopped"
         exit_code = None
         problem = ""
+        onlinefix_retries = 0
         try:
             while True:
                 phase = self._phase(rt)
@@ -616,6 +692,12 @@ class Manager:
                 exe = sdir / SERVER_EXE
                 if not exe.is_file():
                     problem = "valheim_server.exe was not found in the server folder. Pick the Online-Fix .zip on the Dashboard first."
+                    break
+                try:
+                    if fixer.repair_layout(sdir, log=lambda m: self._publish_log(pid, "sys", m)):
+                        self._publish_log(pid, "sys", "[bench] Repaired the Online-Fix server layout (valheim_Data\\Managed).")
+                except fixer.FixError as exc:
+                    problem = str(exc)
                     break
                 if self.require_steam:
                     ok = steamcmd_tool.wait_for_steam(
@@ -696,9 +778,26 @@ class Manager:
                     self._emit_state(pid)
                     threading.Thread(target=self._graceful_stop, args=(pid, proc), daemon=True).start()
                 became_running = False
+                onlinefix_msg = ""
+                next_dialog_check = now + ONLINEFIX_DIALOG_POLL
+                dialog_deadline = now + ONLINEFIX_DIALOG_WINDOW
                 while proc.poll() is None:
-                    if not became_running and time.time() - now >= RUNNING_DELAY:
+                    if not onlinefix_msg and time.time() < dialog_deadline and time.time() >= next_dialog_check:
+                        next_dialog_check = time.time() + ONLINEFIX_DIALOG_POLL
+                        msg = _onlinefix_dialog_error(proc.pid)
+                        if msg:
+                            onlinefix_msg = msg
+                            self._publish_log(pid, "sys", f"[bench] Online-Fix reported: {msg}")
+                            self._publish_log(pid, "sys", "[bench] Closing the server and retrying with a repaired layout…")
+                            self._force_kill_proc(pid, proc)
+                            if proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                    if not onlinefix_msg and not became_running and time.time() - now >= RUNNING_DELAY:
                         became_running = True
+                        onlinefix_retries = 0
                         if rt.proc is proc and rt.status == "starting":
                             with self._lock:
                                 rt.status = "running"
@@ -722,6 +821,21 @@ class Manager:
                         pass
                 with self._lock:
                     rt.proc = None
+                if onlinefix_msg and not (rt.kill_requested or rt.stop_requested or self._closing):
+                    if onlinefix_retries < ONLINEFIX_RETRIES:
+                        onlinefix_retries += 1
+                        self._publish_log(
+                            pid, "sys",
+                            f"[bench] Retrying server launch ({onlinefix_retries} of {ONLINEFIX_RETRIES})…",
+                        )
+                        time.sleep(ONLINEFIX_RETRY_DELAY)
+                        continue
+                    problem = (
+                        f"Online-Fix could not load its managed files ({onlinefix_msg}). "
+                        "Apply the Online-Fix .zip again if this keeps happening."
+                    )
+                    final_status = "crashed"
+                    break
                 if rt.restart_after_stop and not rt.kill_requested and not self._closing:
                     rt.restart_after_stop = False
                     rt.stop_requested = False

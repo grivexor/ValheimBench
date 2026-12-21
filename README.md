@@ -49,7 +49,7 @@ The installer:
 ## Quick start
 
 1. Launch ValheimBench and click **+ New Server**.
-2. On the **Settings** tab, adjust the server name, world name, password and port if you want, then click **Save settings**. (Or keep the defaults below.)
+2. On the **Settings** tab, adjust the server name, world name, password, port or **Server folder** if you want. Click **Save settings** — valid edits are also saved automatically when you leave the tab or start the server.
 3. Open the **Dashboard**. Under **Setup**, click **Choose Online-Fix .zip…** and select your Online-Fix archive. ValheimBench downloads SteamCMD, installs the dedicated server and applies the fix — wait until steps 1 and 2 show **Installed** and **Applied**.
 4. Click **Link playit.gg** and approve the link in the browser page that opens. This is a one-time step; the key is saved in `data/playit`.
 5. Click **Start** in the header. ValheimBench backs up the world, launches the server, and brings the public address online. Copy the address from the **Public address** card and send it to your friends.
@@ -60,8 +60,8 @@ Friends join through **Valheim → Join Game → Join IP** and paste the address
 
 1. **SteamCMD** — downloaded automatically on first use, or point to an existing `steamcmd.exe` in Settings. ValheimBench handles SteamCMD's first-run self-update (the bootstrapper updates itself and exits with code 7 before the real client runs) and retries transient download failures.
 2. **Dedicated server install** — installs Valheim dedicated server, Steam app `896660`, branch `-beta default_old` (1.0.21, matching the Online-Fix client), into the selected server folder (`server/` by default).
-3. **Online-Fix apply** — extracts your `.zip` and copies the `valheim_Data\Managed` and `valheim_Data\Plugins` payload plus `steam_api64.dll`, `winhttp.dll`, `winmm.dll`, `dlllist.txt`, `BepInEx` and the other included files. Replaced files are backed up as `.orig`; `valheim_server.exe` is never overwritten. It creates the `valheim_Data\Managed` junction to `valheim_server_Data\Managed` and writes `steam_appid.txt` with `892970`. `dlllist.txt` is placed in the server root because the Online-Fix loader reads it from there.
-4. **Launch** — starts `valheim_server.exe` directly with `-nographics -batchmode`, server name, port, world, password, `-public 0` or `-public 1`, `-savedir` pointing at the profile's save folder, `-logFile`, extra arguments, and `-crossplay` only when enabled. It opens regular Steam automatically if needed and never runs `start_headless_server.bat`.
+3. **Online-Fix apply** — extracts your `.zip` and copies the `valheim_Data\Managed` and `valheim_Data\Plugins` payload plus `steam_api64.dll`, `winhttp.dll`, `winmm.dll`, `dlllist.txt`, `BepInEx` and the other included files. Replaced files are backed up as `.orig`; `valheim_server.exe` is never overwritten. It makes `valheim_Data\Managed` a real folder of hard links to every file in `valheim_server_Data\Managed` (copies only if the filesystem refuses links) and writes `steam_appid.txt` with `892970`. `dlllist.txt` is placed in the server root because the Online-Fix loader reads it from there.
+4. **Launch** — before starting, ValheimBench checks the `valheim_Data\Managed` folder, converts an old junction to the hard-linked folder, re-creates missing links and refreshes links after SteamCMD updates files, so the server always reads the managed DLLs from its own `valheim_server_Data\Managed`. A real folder is used instead of a junction because processes started by the installer inherit Windows RedirectionGuard, which blocks non-admin junctions and made the loader fail. It then starts `valheim_server.exe` directly with `-nographics -batchmode`, server name, port, world, password, `-public 0` or `-public 1`, `-savedir` pointing at the profile's save folder, `-logFile`, extra arguments, and `-crossplay` only when enabled. It opens regular Steam automatically if needed and never runs `start_headless_server.bat`. If the Online-Fix loader shows a `Failed to load ...` error dialog right after launch, ValheimBench closes it, re-checks the layout and retries the launch automatically (up to two times) before reporting the error in the Console tab.
 5. **Public address (playit.gg)** — clicking **Link playit.gg** registers the claim, opens the approval page, and finishes linking in the background as soon as you approve it. The playit.gg agent runs hidden and is managed with the server. Your permanent `name.gl.at.ply.gg:port` address is shown in the Dashboard with a **Copy address** button and stays the same between sessions.
 6. **Backups and recovery** — a world backup is taken before each start and before each restore. If the server crashes and auto-restart is enabled, it is relaunched after the restart delay, up to 5 times in 10 minutes.
 
@@ -112,7 +112,8 @@ Friends join through **Valheim → Join Game → Join IP** and paste the address
 
 - Options: **List on the Steam server browser (`-public 1`)**, **Crossplay (`-crossplay`)**, **Auto-restart after a crash**, **Start the playit.gg public address with the server**.
 - Fields: **Server name**, **World name** (1–32 characters: letters, numbers, `_` or `-`, no spaces), **Password** (at least 5 characters, no spaces or quotes), **Port (UDP)** (1024–65535; the server uses the port and the next two), **Extra server arguments**, **Restart delay** (1–600 seconds), **Server folder**, **SteamCMD path**, and **Environment variables** (one `KEY=VALUE` per line).
-- **Save settings** stores changes; **Revert** reloads the last saved values. Saved changes take effect the next time the server starts.
+- **Save settings** stores changes; **Revert** reloads the last saved values. Saved changes take effect the next time the server starts. Valid unsaved edits are also saved automatically when you switch tabs, return to the library, click **Start** / **Restart** / a library play button, or choose an Online-Fix `.zip`; invalid fields keep you on the Settings tab until they are fixed.
+- **Server folder** can point at any folder that contains `valheim_server.exe`. Setup installs SteamCMD's dedicated server into that folder and applies the fix there, and the launcher uses the saved folder — a custom path is never replaced by the default `server/` folder.
 - The info card shows the save folder, Online-Fix archive and apply time, and SteamCMD location, with **Rename…** and **Delete Profile…** buttons.
 - The tab scrolls when the window is small.
 
@@ -203,7 +204,7 @@ $env:VALHEIMBENCH_SKIP_STEAM = '1'
 python -m unittest tests.test_bench tests.test_runtime
 ```
 
-`VALHEIMBENCH_SKIP_STEAM=1` stops UI smoke tests from requiring a running Steam client. All 42 tests should pass.
+`VALHEIMBENCH_SKIP_STEAM=1` stops UI smoke tests from requiring a running Steam client. All 50 tests should pass.
 
 ### Build the app and installer
 
@@ -264,4 +265,5 @@ ValheimBench/
 
 - The first setup needs internet access to download SteamCMD and the Valheim dedicated server. The dedicated server is installed from the `default_old` branch (1.0.21) to match the Online-Fix client.
 - Your Online-Fix archive is not included; use your own `.zip` file. ValheimBench never overwrites `valheim_server.exe`.
+- If the app shows `Failed to load ...\valheim_Data\Managed\com.rlabrecque.steamworks.net.dll`, check that **Server folder** in Settings points at the folder that actually contains `valheim_server.exe` (the default is `server/` next to `ValheimBench.exe`) and that the profile is saved. Starting the server now repairs the `valheim_Data\Managed` folder automatically: an old junction or symlink is replaced by a real folder of hard links to `valheim_server_Data\Managed` (no reparse point, so RedirectionGuard cannot block it), missing links are recreated and links to outdated DLLs are refreshed. Setup always installs into the saved **Server folder**. If the error dialog appears once right after setup, the app closes it and retries the launch automatically; if it still appears, re-apply the Online-Fix `.zip` from the Dashboard setup card.
 - ValheimBench is an unofficial companion tool and is not affiliated with Iron Gate Studio, Coffee Stain, Steam, playit.gg, or the Online-Fix team.
